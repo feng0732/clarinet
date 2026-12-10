@@ -10,6 +10,30 @@
   clarinet.CParser           = CParser;
   clarinet.CStream           = CStream;
   clarinet.createStream      = createStream;
+
+  // Marker/version for the serializable checkpoint format. A checkpoint is a
+  // plain JSON-safe object containing only parser progress (FSM state, return
+  // stack, absolute positions and the unfinished lexeme); it never contains
+  // the consumed input prefix.
+  var CHECKPOINT_FORMAT = "clarinet-checkpoint";
+  var CHECKPOINT_VERSION = 1;
+  clarinet.CHECKPOINT_FORMAT = CHECKPOINT_FORMAT;
+
+  // Serializable parsing checkpoints: capture the full parser state at a
+  // chunk boundary and hand it to a brand new parser (possibly in another
+  // process). See createCheckpoint / restoreCheckpoint below.
+  clarinet.checkpoint        = checkpointParser;
+  clarinet.createCheckpoint  = checkpointParser;
+  clarinet.saveCheckpoint    = checkpointParser;
+  clarinet.snapshot          = checkpointParser;
+  clarinet.fromCheckpoint    = fromCheckpoint;
+  clarinet.createParserFromCheckpoint = fromCheckpoint;
+  clarinet.restoreCheckpoint = restoreParserCheckpoint;
+  clarinet.loadCheckpoint    = restoreParserCheckpoint;
+  clarinet.restore           = fromCheckpoint;
+  clarinet.serializeCheckpoint   = serializeCheckpoint;
+  clarinet.deserializeCheckpoint = deserializeCheckpoint;
+  clarinet.parser.fromCheckpoint  = fromCheckpoint;
   clarinet.MAX_BUFFER_LENGTH = 64 * 1024;
   clarinet.DEBUG             = (env.CDEBUG==='debug');
   clarinet.INFO              = (env.CDEBUG==='debug' || env.CDEBUG==='info');
@@ -157,6 +181,154 @@
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // Serializable parse checkpoints
+  //
+  // A checkpoint captures exactly the persistent state of a CParser at a
+  // chunk boundary: the FSM state, the return-state stack, the absolute
+  // position/line/column (so error locations keep pointing into the original
+  // document), and the unfinished lexeme (pending key/string/number plus the
+  // escape/unicode bookkeeping). It deliberately does NOT contain any part of
+  // the consumed input, so its size stays proportional to the nesting depth
+  // and the unfinished lexeme rather than to the prefix length.
+  // ---------------------------------------------------------------------------
+
+  function isCheckpointInput (input) {
+    if (input && typeof input === "object") {
+      return input.format === CHECKPOINT_FORMAT;
+    }
+    if (typeof input === "string" && input) {
+      try {
+        var parsed = JSON.parse(input);
+        return !!(parsed && typeof parsed === "object" &&
+                  parsed.format === CHECKPOINT_FORMAT);
+      } catch (ex) {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  function normalizeCheckpoint (input) {
+    if (typeof input === "string") {
+      input = JSON.parse(input);
+    }
+    if (!input || typeof input !== "object") {
+      throw new Error("Invalid clarinet checkpoint: expected an object or JSON string");
+    }
+    // Marked checkpoints are the supported interchange format. Unmarked state
+    // bags with the essential fields are accepted as a lenient fallback.
+    if (input.format !== CHECKPOINT_FORMAT &&
+        (typeof input.state !== "number" || !Array.isArray(input.stack))) {
+      throw new Error("Not a clarinet checkpoint (unexpected format marker)");
+    }
+    return input;
+  }
+
+  function createCheckpoint (parser) {
+    if (parser.error) {
+      throw new Error("Cannot create a checkpoint from a parser that has an unresolved error; call resume() first");
+    }
+    if (parser.closed) {
+      throw new Error("Cannot create a checkpoint from a finished (closed) parser");
+    }
+    return {
+      format: CHECKPOINT_FORMAT,
+      version: CHECKPOINT_VERSION,
+      options: parser.opt || {},
+      state: parser.state,
+      stack: Array.prototype.slice.call(parser.stack),
+      depth: parser.depth || 0,
+      // Absolute coordinates into the original document; the receiver must not
+      // reset these to zero or error positions would drift.
+      position: parser.position,
+      line: parser.line,
+      column: parser.column,
+      // `p` is the previous character code used by number exponent sign
+      // handling across chunk boundaries.
+      previousChar: parser.p,
+      // Pending lexeme. textNode is null when no key/string is open; the
+      // parser itself uses undefined internally, which JSON cannot represent.
+      textNode: parser.textNode === undefined ? null : parser.textNode,
+      numberNode: parser.numberNode || "",
+      // In-string escape / \uXXXX bookkeeping.
+      slashed: parser.slashed === true,
+      unicodeI: parser.unicodeI || 0,
+      unicodeS: parser.unicodeS == null ? "" : parser.unicodeS,
+      bufferCheckPosition: parser.bufferCheckPosition
+    };
+  }
+
+  function restoreCheckpoint (parser, input) {
+    var cp = normalizeCheckpoint(input);
+
+    parser.opt = (cp.options && typeof cp.options === "object")
+      ? cp.options
+      : (parser.opt || {});
+
+    parser.state = cp.state;
+    parser.stack = Array.isArray(cp.stack) ? cp.stack.slice() : [];
+    parser.depth = typeof cp.depth === "number" ? cp.depth : 0;
+
+    parser.position = cp.position || 0;
+    parser.line     = cp.line || 1;
+    parser.column   = cp.column || 0;
+
+    parser.p = cp.previousChar !== undefined ? cp.previousChar : "";
+    parser.c = "";
+    parser.q = parser.q || "";
+
+    parser.textNode = (cp.textNode === null || cp.textNode === undefined)
+      ? undefined
+      : cp.textNode;
+    parser.numberNode = cp.numberNode || "";
+
+    parser.slashed  = cp.slashed === true;
+    parser.unicodeI = cp.unicodeI || 0;
+    parser.unicodeS = cp.unicodeS == null ? null : cp.unicodeS;
+
+    parser.bufferCheckPosition = typeof cp.bufferCheckPosition === "number"
+      ? cp.bufferCheckPosition
+      : clarinet.MAX_BUFFER_LENGTH;
+
+    // A checkpoint describes a parser stopped between chunks of a live
+    // document, so it is never in the closed/error/reset state.
+    parser.error = null;
+    parser.closed = false;
+    parser.closedRoot = false;
+    parser.sawRoot = false;
+    parser.tag = null;
+
+    return parser;
+  }
+
+  function checkpointParser (parser) {
+    return createCheckpoint(parser);
+  }
+
+  function restoreParserCheckpoint (parser, cp) {
+    return restoreCheckpoint(parser, cp);
+  }
+
+  function fromCheckpoint (input, opt) {
+    var cp = normalizeCheckpoint(input);
+    var parser = new CParser(opt || (cp.options && typeof cp.options === "object" ? cp.options : {}));
+    restoreCheckpoint(parser, cp);
+    // An explicitly supplied options bag wins over the options captured in
+    // the checkpoint; otherwise the checkpoint's own options are restored so
+    // the resumed parse is identical to the original one.
+    if (opt) parser.opt = opt;
+    return parser;
+  }
+
+  function serializeCheckpoint (cp) {
+    return JSON.stringify(normalizeCheckpoint(cp));
+  }
+
+  function deserializeCheckpoint (serialized) {
+    return normalizeCheckpoint(serialized);
+  }
+
   var stringTokenPattern = /[\\"\n]/g;
 
   function CParser (opt) {
@@ -179,6 +351,10 @@
     parser.unicodeS = null;
     parser.depth    = 0;
     emit(parser, "onready");
+
+    // A checkpoint (plain object or JSON string) may be passed straight to the
+    // constructor, so `clarinet.parser(checkpoint)` yields a resumed parser.
+    if (isCheckpointInput(opt)) restoreCheckpoint(parser, opt);
   }
 
   CParser.prototype =
@@ -186,7 +362,27 @@
     , write  : write
     , resume : function () { this.error = null; return this; }
     , close  : function () { return this.write(null); }
+    // Capture all progress at the current chunk boundary as a JSON-safe
+    // checkpoint. The returned object can be JSON.stringify'd, sent to another
+    // process and restored with CParser.fromCheckpoint / restoreCheckpoint.
+    , checkpoint : function () { return createCheckpoint(this); }
+    , getCheckpoint : function () { return createCheckpoint(this); }
+    , snapshot   : function () { return createCheckpoint(this); }
+    , save       : function () { return createCheckpoint(this); }
+    , serializeCheckpoint : function () { return JSON.stringify(createCheckpoint(this)); }
+    // Resume this very parser instance from a checkpoint (mainly useful when a
+    // parser was constructed normally and the state is loaded afterwards).
+    , restoreCheckpoint : function (cp) { restoreCheckpoint(this, cp); return this; }
+    , setCheckpoint    : function (cp) { restoreCheckpoint(this, cp); return this; }
+    , loadCheckpoint    : function (cp) { restoreCheckpoint(this, cp); return this; }
+    , load              : function (cp) { restoreCheckpoint(this, cp); return this; }
+    , restore            : function (cp) { restoreCheckpoint(this, cp); return this; }
+    // JSON.stringify(parser) produces the compact checkpoint.
+    , toJSON : function () { return createCheckpoint(this); }
     };
+
+  CParser.fromCheckpoint = fromCheckpoint;
+  CParser.deserializeCheckpoint = deserializeCheckpoint;
 
   try        { Stream = require("stream").Stream; }
   catch (ex) { Stream = function () {}; }
@@ -319,6 +515,68 @@
     clearBuffers(this._parser);
     this.emit("close");
   };
+
+  // Checkpoint the whole stream, including the tiny UTF-8 multi-byte
+  // reassembly state that lives in the stream wrapper (the parser checkpoint
+  // itself is nested under `parser`). The result is plain JSON data.
+  CStream.prototype.checkpoint = function () {
+    var framing = {
+        bytes_remaining   : this.bytes_remaining
+      , bytes_in_sequence : this.bytes_in_sequence
+      , string            : this.string || ""
+      , temp2             : Array.prototype.slice.call(this.temp_buffs[2])
+      , temp3             : Array.prototype.slice.call(this.temp_buffs[3])
+      , temp4             : Array.prototype.slice.call(this.temp_buffs[4])
+    };
+    return {
+      format : "clarinet-stream-checkpoint",
+      version: CHECKPOINT_VERSION,
+      parser : this._parser.checkpoint(),
+      framing: framing
+    };
+  };
+
+  CStream.prototype.snapshot = function () { return this.checkpoint(); };
+  CStream.prototype.save = function () { return this.checkpoint(); };
+
+  CStream.prototype.restoreCheckpoint = function (cp) {
+    var snapshot = normalizeStreamCheckpoint(cp);
+    var f = snapshot.framing || {};
+    this.bytes_remaining   = f.bytes_remaining || 0;
+    this.bytes_in_sequence = f.bytes_in_sequence || 0;
+    this.string            = f.string || "";
+    if (f.temp2) this.temp_buffs[2] = Buffer.from(f.temp2);
+    if (f.temp3) this.temp_buffs[3] = Buffer.from(f.temp3);
+    if (f.temp4) this.temp_buffs[4] = Buffer.from(f.temp4);
+    this._parser.restoreCheckpoint(snapshot.parser || snapshot);
+    return this;
+  };
+
+  CStream.prototype.loadCheckpoint = function (cp) { return this.restoreCheckpoint(cp); };
+  CStream.prototype.load = function (cp) { return this.restoreCheckpoint(cp); };
+  CStream.prototype.restore = function (cp) { return this.restoreCheckpoint(cp); };
+
+  CStream.fromCheckpoint = function (cp, opt) {
+    var stream = new CStream(opt);
+    stream.restoreCheckpoint(cp);
+    return stream;
+  };
+  clarinet.CStream.fromCheckpoint = CStream.fromCheckpoint;
+  clarinet.createStreamFromCheckpoint = CStream.fromCheckpoint;
+
+  function normalizeStreamCheckpoint (input) {
+    if (typeof input === "string") input = JSON.parse(input);
+    if (!input || typeof input !== "object") {
+      throw new Error("Invalid clarinet stream checkpoint");
+    }
+    // A bare parser checkpoint is also accepted and simply leaves the UTF-8
+    // framing at its initial (no partial character) state.
+    if (input.format === CHECKPOINT_FORMAT) return { parser: input };
+    if (input.format !== "clarinet-stream-checkpoint") {
+      throw new Error("Not a clarinet stream checkpoint");
+    }
+    return input;
+  }
 
   function emit(parser, event, data) {
     if(clarinet.INFO) console.log('-- emit', event, data);

@@ -38,7 +38,7 @@
     "underscore": "1.2.3"
   },
   "scripts": {
-    "test": "mocha -r should -t 10000 -s 2000 test/parser.spec.js test/clarinet.js test/npm.js test/utf8-chunks.js test/positions.js",
+    "test": "mocha -r should -t 10000 -s 2000 test/parser.spec.js test/clarinet.js test/npm.js test/utf8-chunks.js test/positions.js test/checkpoint.js",
     "bench": "cd benchmark && npm test",
     "prebench": "cd benchmark && test -e node_modules || npm i --ignore-scripts"
   },

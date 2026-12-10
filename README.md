@@ -134,6 +134,71 @@ if it's `true`, then wait for the `ready` event to write again.
 
 and a bunch of other stuff that you probably shouldn't touch.
 
+## checkpoints (serializable parse progress)
+
+When a long JSON stream is parsed in blocks and the work has to move to
+another process (or another parser instance), you can capture the parser's
+progress at any block boundary as a small, plain JSON-safe **checkpoint** and
+resume a brand new parser from it. The checkpoint contains only the parser
+state — the state machine position, the return-state stack, the absolute
+`line`/`column`/`position` coordinates and the unfinished lexeme (a partial
+key/string/number plus escape bookkeeping). It never contains the consumed
+prefix, so its size stays proportional to the nesting depth and the pending
+lexeme: with depth ≤ 4 and an unfinished lexeme ≤ 256 characters the
+checkpoint is well under 8 KiB even after more than 1 MiB of input.
+
+``` js
+var clarinet = require("clarinet")
+  , sender   = clarinet.parser()
+  ;
+
+sender.onvalue = function (v) { /* events already delivered to this process */ };
+
+// Feed the first block(s) of the stream ...
+sender.write(chunkA);
+sender.write(chunkB);
+
+// ... then snapshot progress. This object survives JSON.stringify / IPC /
+// files / another process.
+var checkpoint = sender.checkpoint();
+var wire       = JSON.stringify(checkpoint);
+
+// In the receiving process: build a fresh parser that has never seen the
+// prefix and continue with the next block.
+var receiver = clarinet.fromCheckpoint(JSON.parse(wire));
+receiver.onvalue = function (v) { /* only values from chunkC onwards */ };
+receiver.write(chunkC);
+receiver.close();
+```
+
+The resumed parser produces exactly the events and values that an
+uninterrupted parse would produce for the remaining input; events already
+emitted by the sender are not repeated, and error messages still report
+positions relative to the original document (the coordinates are absolute,
+not restarted at zero).
+
+Equivalent entry points:
+
+* `parser.checkpoint()` (aliases `parser.snapshot()`, `parser.save()`) —
+  returns the checkpoint object. `JSON.stringify(parser)` also yields it via
+  `toJSON`.
+* `clarinet.fromCheckpoint(cp[, opt])` / `clarinet.CParser.fromCheckpoint(cp)`
+  / `clarinet.parser.fromCheckpoint(cp)` — create a resumed parser from a
+  checkpoint object or JSON string. Passing a checkpoint directly to the
+  constructor also works: `new clarinet.CParser(cp)`.
+* `parser.restoreCheckpoint(cp)` (aliases `loadCheckpoint`, `load`, `restore`)
+  — load a checkpoint into an existing parser instance.
+* `clarinet.serializeCheckpoint(cp)` / `clarinet.deserializeCheckpoint(wire)`
+  — explicit JSON helpers.
+* `clarinet.checkpoint(parser)` (aliases `createCheckpoint`, `saveCheckpoint`,
+  `snapshot`) — functional form.
+
+Checkpoints are taken between `write()` calls; do not checkpoint a parser that
+has an unresolved `error` (call `resume()` first). The streaming wrapper
+supports the same flow and additionally snapshots its UTF-8 multi-byte
+reassembly state: `stream.checkpoint()` /
+`clarinet.CStream.fromCheckpoint(cp)`.
+
 ## events
 
 all events emit with a single argument. to listen to an event, assign a
