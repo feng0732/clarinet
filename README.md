@@ -151,6 +151,47 @@ this happens *much* more in strict mode. argument: instance of `Error`.
 
 `value` - a json value. argument: value, can be a bool, null, string on number
 
+### raw string lexemes
+
+`value`, `key` and `openobject` hand you the *decoded* string, so different
+source spellings such as `\/` and `/` become indistinguishable and the
+original text is lost. for auditing use cases that need the exact source
+spelling, three extra events deliver the **verbatim string lexeme** — quotes
+and escape sequences included, exactly as they appeared in the input:
+
+* `stringstart` - the opening quote of a string was read. argument: the quote
+  character (`"`).
+* `stringchunk` - a fragment of the string in its original spelling. escape
+  sequences are delivered unmodified (e.g. the six characters of `A`
+  arrive literally, instead of being decoded to `A`), and the opening quote
+  is part of the first chunk.
+* `stringend` - the closing quote was read. argument: the quote character
+  (`"`); it is also included in the final `stringchunk`.
+
+these events only fire while a listener is attached, so parsers without a
+raw listener keep their exact classic event sequence. concatenating every
+`stringchunk` between a `stringstart`/`stringend` pair reproduces the source
+lexeme character for character regardless of how the input is split across
+`write` calls, even while the string is still open. the fragments are sliced
+straight from the incoming chunks, so the audit bookkeeping stays constant
+in size no matter how long the string grows:
+
+``` js
+var parser = require("clarinet").parser();
+var lexeme = "";
+parser.onstringstart = function () { lexeme = ""; };
+parser.onstringchunk = function (fragment) { lexeme += fragment; };
+parser.onstringend = function () {
+  // lexeme now holds the exact original spelling, e.g. "a\/b" stays "a\/b"
+  console.log(lexeme);
+};
+parser.write('["a\\/b"]').close(); // logs: "a\/b"
+```
+
+the same events are available on the stream interface via
+`stream.on("stringchunk", handler)` and are listed in
+`clarinet.RAW_STRING_EVENTS`.
+
 `openobject` - object was opened. argument: key, a string with the first key of the object (if any)
 
 `key` - an object key: argument: key, a string with the current key. Not called for first key (use `openobject` for that).

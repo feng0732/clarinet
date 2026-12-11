@@ -10,6 +10,13 @@
   clarinet.CParser           = CParser;
   clarinet.CStream           = CStream;
   clarinet.createStream      = createStream;
+  // Verbatim string-lexeme events (see RAW_STRING_EVENTS below). Kept separate
+  // from EVENTS so the classic decoded event sequence is unchanged.
+  clarinet.RAW_STRING_EVENTS =
+    [ "stringstart"
+    , "stringchunk"
+    , "stringend"
+    ];
   clarinet.MAX_BUFFER_LENGTH = 64 * 1024;
   clarinet.DEBUG             = (env.CDEBUG==='debug');
   clarinet.INFO              = (env.CDEBUG==='debug' || env.CDEBUG==='info');
@@ -157,6 +164,62 @@
     }
   }
 
+  // Raw string-lexeme events. These are not part of `clarinet.EVENTS` on
+  // purpose: they only fire while a listener is attached, so existing
+  // consumers keep their exact event sequence. They deliver the *verbatim*
+  // spelling of a JSON string (opening and closing quotes plus the original
+  // escape spellings) instead of the decoded value, so an auditor can rebuild
+  // the source text character for character even when the input is split into
+  // arbitrary chunks.
+  var RAW_STRING_EVENTS =
+        [ "stringstart"
+        , "stringchunk"
+        , "stringend"
+        ];
+
+  function hasRawStringListener (parser) {
+    for (var i = 0; i < RAW_STRING_EVENTS.length; i++) {
+      if (parser["on" + RAW_STRING_EVENTS[i]]) return true;
+    }
+    return false;
+  }
+
+  // Begin tracking the raw lexeme of a string at its opening quote.
+  // `quoteIndex` is the index, inside the current chunk, of the `"`.
+  function startRawString (parser, chunk, quoteIndex) {
+    if (!hasRawStringListener(parser)) return;
+    parser.rawStringActive = true;
+    emit(parser, "onstringstart", chunk.charAt(quoteIndex));
+    // Deliver the opening quote straight away and point the cursor just past
+    // it. After this the raw cursor always references the *current* chunk, so
+    // the bookkeeping survives the input being split into arbitrarily small
+    // writes without ever buffering the string itself.
+    emit(parser, "onstringchunk", chunk.charAt(quoteIndex));
+    parser.rawStarti = quoteIndex + 1;
+  }
+
+  // Deliver every verbatim source character accumulated since the last flush,
+  // up to (but not including) `endIndex` in the current chunk. Emitting slices
+  // straight from the input chunks means no per-string raw buffer is ever
+  // allocated: audit state stays constant however long the string grows.
+  function flushRawString (parser, chunk, endIndex) {
+    if (!parser.rawStringActive) return;
+    if (endIndex > parser.rawStarti) {
+      emit(parser, "onstringchunk",
+           chunk.substring(parser.rawStarti, endIndex));
+    }
+    parser.rawStarti = endIndex;
+  }
+
+  function endRawString (parser, chunk, quoteIndex) {
+    if (!parser.rawStringActive) return;
+    // Include the closing quote in the delivered lexeme.
+    flushRawString(parser, chunk, quoteIndex + 1);
+    parser.rawStringActive = false;
+    parser.rawStarti       = 0;
+    emit(parser, "onstringend", chunk.charAt(quoteIndex));
+  }
+
   var stringTokenPattern = /[\\"\n]/g;
 
   function CParser (opt) {
@@ -178,6 +241,9 @@
     parser.unicodeI = 0;
     parser.unicodeS = null;
     parser.depth    = 0;
+    // Raw string-lexeme bookkeeping (see RAW_STRING_EVENTS).
+    parser.rawStringActive = false;
+    parser.rawStarti       = 0;
     emit(parser, "onready");
   }
 
@@ -304,7 +370,8 @@
 
   CStream.prototype.on = function (ev, handler) {
     var me = this;
-    if (!me._parser["on"+ev] && streamWraps.indexOf(ev) !== -1) {
+    if (!me._parser["on"+ev] &&
+        (streamWraps.indexOf(ev) !== -1 || RAW_STRING_EVENTS.indexOf(ev) !== -1)) {
       me._parser["on"+ev] = function () {
         var args = arguments.length === 1 ? [arguments[0]]
                  : Array.apply(null, arguments);
@@ -434,7 +501,10 @@
               continue;
             } else  parser.stack.push(S.CLOSE_OBJECT);
           }
-          if(c === Char.doubleQuote) parser.state = S.STRING;
+          if(c === Char.doubleQuote) {
+            startRawString(parser, chunk, i - 1);
+            parser.state = S.STRING;
+          }
           else error(parser, "Malformed object key should start with \"");
         continue;
 
@@ -477,7 +547,10 @@
               parser.stack.push(S.CLOSE_ARRAY);
             }
           }
-               if(c === Char.doubleQuote) parser.state = S.STRING;
+               if(c === Char.doubleQuote) {
+                 startRawString(parser, chunk, i - 1);
+                 parser.state = S.STRING;
+               }
           else if(c === Char.openBrace) parser.state = S.OPEN_OBJECT;
           else if(c === Char.openBracket) parser.state = S.OPEN_ARRAY;
           else if(c === Char.t) parser.state = S.TRUE;
@@ -515,6 +588,17 @@
             , slashed = parser.slashed
             , unicodeI = parser.unicodeI
             ;
+          // Raw-lexeme cursor, kept in the current chunk's index space.
+          // startRawString delivers the opening quote and leaves rawStarti
+          // just past it. If the string stayed open across a previous write,
+          // flush whatever that write had not flushed yet and re-anchor on the
+          // first character this STRING case processes (i-1).
+          if (parser.rawStringActive) {
+            if (parser.rawStarti < i - 1) {
+              flushRawString(parser, chunk, i - 1);
+            }
+            parser.rawStarti = i - 1;
+          }
           STRING_BIGLOOP: while (true) {
             if (clarinet.DEBUG)
               console.log(i,c,clarinet.STATE[parser.state]
@@ -533,21 +617,31 @@
                 unicodeI++;
               }
               // we can just break here: no stuff we skipped that still has to be sliced out or so
-              if (!c) break STRING_BIGLOOP;
+              if (!c) {
+                // raw hex digits (and any partial \u sequence) stay verbatim
+                flushRawString(parser, chunk, i - 1);
+                break STRING_BIGLOOP;
+              }
             }
             if (c === Char.doubleQuote && !slashed) {
               parser.state = parser.stack.pop() || S.VALUE;
               parser.textNode += chunk.substring(starti, i-1);
               parser.position += i - 1 - starti;
+              endRawString(parser, chunk, i - 1);
               break;
             }
             if (c === Char.backslash && !slashed) {
               slashed = true;
               parser.textNode += chunk.substring(starti, i-1);
               parser.position += i - 1 - starti;
+              // hand over the raw text up to and including the backslash
+              flushRawString(parser, chunk, i);
               c = chunk.charCodeAt(i++);
               parser.position++;
-              if (!c) break;
+              if (!c) {
+                // backslash was the last char of this chunk: it is already flushed
+                break;
+              }
             }
             if (slashed) {
               slashed = false;
@@ -563,10 +657,15 @@
               } else {
                 parser.textNode += String.fromCharCode(c);
               }
+              // preserve the original escape spelling, e.g. the "n" of "\n"
+              flushRawString(parser, chunk, i);
               c = chunk.charCodeAt(i++);
               parser.position++;
               starti = i-1;
-              if (!c) break;
+              if (!c) {
+                // escape completed at the chunk edge; its spelling is already flushed
+                break;
+              }
               else continue;
             }
 
@@ -576,6 +675,8 @@
               i = chunk.length+1;
               parser.textNode += chunk.substring(starti, i-1);
               parser.position += i - 1 - starti;
+              // string still open: stream every plain character already received
+              flushRawString(parser, chunk, i - 1);
               break;
             }
             i = reResult.index+1;
@@ -583,6 +684,7 @@
             if (!c) {
               parser.textNode += chunk.substring(starti, i-1);
               parser.position += i - 1 - starti;
+              flushRawString(parser, chunk, i - 1);
               break;
             }
           }
