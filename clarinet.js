@@ -157,6 +157,61 @@
     }
   }
 
+  // Optional rejection of duplicate object members. The check is opt-in and
+  // compares decoded key names within the object scope they belong to. When
+  // disabled (the default) no scope records are kept and parsing follows the
+  // original behavior. A few descriptive option names are accepted as well.
+  var UNIQUE_KEY_OPTIONS = [
+        "uniqueKeys"
+      , "checkDuplicateKeys"
+      , "rejectDuplicateKeys"
+      , "duplicateKeys"
+      , "noDuplicateKeys"
+      , "strictDuplicateKeys"
+      , "strict"
+    ];
+
+  function uniqueKeysEnabled (opt) {
+    if (!opt) return false;
+    for (var i = 0; i < UNIQUE_KEY_OPTIONS.length; i++) {
+      if (opt[UNIQUE_KEY_OPTIONS[i]]) return true;
+    }
+    // Inverted form: allowDuplicateKeys defaults to the legacy permissive
+    // behavior; setting it to false turns the uniqueness check on.
+    if (opt.allowDuplicateKeys === false) return true;
+    return false;
+  }
+
+  function pushKeyScope (parser) {
+    if (parser.uniqueKeys) parser.keyScopes.push(Object.create(null));
+  }
+
+  function popKeyScope (parser) {
+    if (parser.uniqueKeys) parser.keyScopes.pop();
+  }
+
+  // Records a decoded object key in the scope of the object that owns it.
+  // Returns false (after reporting an error) when the same decoded name was
+  // already seen in this scope. Records of closed objects are popped together
+  // with their scope, so they never linger.
+  function rememberObjectKey (parser) {
+    if (!parser.uniqueKeys) return true;
+    var scope = parser.keyScopes[parser.keyScopes.length - 1]
+      , name  = parser.textNode
+      ;
+    if (scope && Object.prototype.hasOwnProperty.call(scope, name)) {
+      // Drop the decoded key before reporting: error() flushes any pending
+      // text node through closeValue(), and the rejected member must never be
+      // delivered as a value or key.
+      parser.textNode = undefined;
+      parser.duplicateKeyRejected = true;
+      error(parser, "Duplicate object key: " + name);
+      return false;
+    }
+    if (scope) scope[name] = true;
+    return true;
+  }
+
   var stringTokenPattern = /[\\"\n]/g;
 
   function CParser (opt) {
@@ -178,6 +233,9 @@
     parser.unicodeI = 0;
     parser.unicodeS = null;
     parser.depth    = 0;
+    parser.uniqueKeys = uniqueKeysEnabled(parser.opt);
+    parser.keyScopes = new Array();
+    parser.duplicateKeyRejected = false;
     emit(parser, "onready");
   }
 
@@ -365,6 +423,11 @@
   }
 
   function end(parser) {
+    // A duplicate member was rejected and delivery already stopped at that
+    // member. Do not pile a second, misleading "Unexpected end" error on top;
+    // the duplicate error remains the single reported failure.
+    if (parser.duplicateKeyRejected) return parser;
+
     if (parser.state !== S.VALUE || parser.depth !== 0)
       error(parser, "Unexpected end");
 
@@ -389,7 +452,7 @@
     var i = 0, c = chunk.charCodeAt(0), p = parser.p;
     var lockIncrements = false;
     if (clarinet.DEBUG) console.log('write -> [' + chunk + ']');
-    while (c) {
+    parseLoop: while (c) {
       p = c;
       parser.c = c = chunk.charCodeAt(i++);
       // if chunk doesnt have next, like streaming char by char
@@ -414,7 +477,10 @@
       switch (parser.state) {
 
         case S.BEGIN:
-          if (c === Char.openBrace) parser.state = S.OPEN_OBJECT;
+          if (c === Char.openBrace) {
+            parser.state = S.OPEN_OBJECT;
+            pushKeyScope(parser);
+          }
           else if (c === Char.openBracket) parser.state = S.OPEN_ARRAY;
           else if (!isWhitespace(c))
             error(parser, "Non-whitespace before {[.");
@@ -430,6 +496,7 @@
               this.depth++;
               emit(parser, 'oncloseobject');
               this.depth--;
+              popKeyScope(parser);
               parser.state = parser.stack.pop() || S.VALUE;
               continue;
             } else  parser.stack.push(S.CLOSE_OBJECT);
@@ -443,6 +510,9 @@
           if (isWhitespace(c)) continue;
           var event = (parser.state === S.CLOSE_KEY) ? 'key' : 'object';
           if(c === Char.colon) {
+            // The decoded key name is final here; reject a repeat in this
+            // object scope before the key (or openobject) event is delivered.
+            if (!rememberObjectKey(parser)) break parseLoop;
             if(parser.state === S.CLOSE_OBJECT) {
               parser.stack.push(S.CLOSE_OBJECT);
               closeValue(parser, 'onopenobject');
@@ -452,6 +522,7 @@
           } else if (c === Char.closeBrace) {
             emitNode(parser, 'oncloseobject');
             this.depth--;
+            popKeyScope(parser);
             parser.state = parser.stack.pop() || S.VALUE;
           } else if(c === Char.comma) {
             if(parser.state === S.CLOSE_OBJECT)
@@ -478,7 +549,10 @@
             }
           }
                if(c === Char.doubleQuote) parser.state = S.STRING;
-          else if(c === Char.openBrace) parser.state = S.OPEN_OBJECT;
+          else if(c === Char.openBrace) {
+            parser.state = S.OPEN_OBJECT;
+            pushKeyScope(parser);
+          }
           else if(c === Char.openBracket) parser.state = S.OPEN_ARRAY;
           else if(c === Char.t) parser.state = S.TRUE;
           else if(c === Char.f) parser.state = S.FALSE;

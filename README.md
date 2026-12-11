@@ -106,6 +106,19 @@ settings supported:
 * `trim` - boolean. whether or not to trim text and comment nodes.
 * `normalize` - boolean. if true, then turn any whitespace into a single
   space.
+* `uniqueKeys` - boolean, defaults to `false`. when true, the parser rejects
+  JSON objects that contain duplicate member names. names are compared after
+  JSON decoding (so `"a"` and `"a"` are the same name) and only within
+  the scope of the object that owns them: the same name may still appear in
+  sibling or nested objects. a duplicate reports a `error` event (and sets
+  `parser.error`) at the second occurrence; the duplicate member's events and
+  all later content are not delivered, and further `write`/`close` calls
+  re-throw the error until the parser is reset. the per-object name records
+  are released as soon as each object closes. when the option is off (the
+  default) all members are delivered exactly as before. the same check is also
+  enabled by the aliases `checkDuplicateKeys`, `rejectDuplicateKeys`,
+  `duplicateKeys`, `noDuplicateKeys`, `strictDuplicateKeys` and `strict`, or by
+  setting `allowDuplicateKeys` to `false`.
 
 ## methods
 
