@@ -193,6 +193,43 @@
 
   function createStream (opt) { return new CStream(opt); }
 
+  function allocBuffer (size) {
+    return Buffer.alloc ? Buffer.alloc(size) : new Buffer(size);
+  }
+
+  function toBuffer (data) {
+    if (Buffer.isBuffer && Buffer.isBuffer(data)) return data;
+    return Buffer.from ? Buffer.from(data) : new Buffer(data);
+  }
+
+  // Returns the number of bytes in a valid UTF-8 sequence started by `byte`,
+  // or 0 when `byte` cannot start a sequence. Continuation bytes and the
+  // overlong / out-of-range lead bytes (0x80-0xC1, 0xF5-0xFF) are rejected.
+  function utf8SequenceLength (byte) {
+    if (byte >= 0xC2 && byte <= 0xDF) return 2;
+    if (byte >= 0xE0 && byte <= 0xEF) return 3;
+    if (byte >= 0xF0 && byte <= 0xF4) return 4;
+    return 0;
+  }
+
+  // Allowed range for the second byte of a sequence. The special cases rule
+  // out overlong encodings (0xE0 / 0xF0), UTF-16 surrogate halves (0xED) and
+  // code points above U+10FFFF (0xF4).
+  function utf8SecondByteRange (lead) {
+    if (lead >= 0xC2 && lead <= 0xDF) return [0x80, 0xBF];
+    if (lead >= 0xE0 && lead <= 0xEF) {
+      if (lead === 0xE0) return [0xA0, 0xBF];
+      if (lead === 0xED) return [0x80, 0x9F];
+      return [0x80, 0xBF];
+    }
+    if (lead >= 0xF0 && lead <= 0xF4) {
+      if (lead === 0xF0) return [0x90, 0xBF];
+      if (lead === 0xF4) return [0x80, 0x8F];
+      return [0x80, 0xBF];
+    }
+    return [0x80, 0xBF];
+  }
+
   function CStream (opt) {
     if (!(this instanceof CStream)) return new CStream(opt);
 
@@ -200,11 +237,11 @@
     this.writable = true;
     this.readable = true;
 
-    //var Buffer = this.Buffer || function Buffer () {}; // if we don't have Buffers, fake it so we can do `var instanceof Buffer` and not throw an error
     this.bytes_remaining = 0; // number of bytes remaining in multi byte utf8 char to read after split boundary
     this.bytes_in_sequence = 0; // bytes in multi byte utf8 char to read
-    this.temp_buffs = { "2": new Buffer(2), "3": new Buffer(3), "4": new Buffer(4) }; // for rebuilding chars split before boundary is reached
+    this.temp_buffs = { "2": allocBuffer(2), "3": allocBuffer(3), "4": allocBuffer(4) }; // for rebuilding chars split before boundary is reached
     this.string = '';
+    this._encodingError = null; // set once an invalid UTF-8 sequence was seen
 
     var me = this;
     Stream.apply(me);
@@ -236,68 +273,120 @@
     { constructor: { value: CStream } });
 
   CStream.prototype.write = function (data) {
-    data = new Buffer(data);
-    for (var i = 0; i < data.length; i++) {
+    data = toBuffer(data);
+
+    // once an encoding error was reported the stream stops accepting input
+    if (this._encodingError) return false;
+
+    var i = 0;
+
+    // finish a multi byte char that was split across data chunks
+    while (this.bytes_remaining > 0 && i < data.length) {
+      var index = this.bytes_in_sequence - this.bytes_remaining
+        , byte  = data[i++]
+        ;
+      if (!this._validSequenceByte(this.temp_buffs[this.bytes_in_sequence], index, byte)) {
+        return this._failEncoding(byte, "Invalid UTF-8 sequence");
+      }
+      this.temp_buffs[this.bytes_in_sequence][index] = byte;
+      this.bytes_remaining--;
+
+      if (this.bytes_remaining === 0) {
+        this._emitString(this.temp_buffs[this.bytes_in_sequence].slice(0, this.bytes_in_sequence));
+        this.bytes_in_sequence = 0;
+      }
+    }
+
+    while (i < data.length) {
       var n = data[i];
 
-      // check for carry over of a multi byte char split between data chunks
-      // & fill temp buffer it with start of this data chunk up to the boundary limit set in the last iteration
-      if (this.bytes_remaining > 0) {
-        for (var j = 0; j < this.bytes_remaining; j++) {
-          this.temp_buffs[this.bytes_in_sequence][this.bytes_in_sequence - this.bytes_remaining + j] = data[j];
+      // parse multi byte (>=128) chars one at a time
+      if (n >= 128) {
+        var seqLen = utf8SequenceLength(n);
+        if (seqLen === 0) {
+          return this._failEncoding(n, "Invalid UTF-8 lead byte");
         }
-        this.string = this.temp_buffs[this.bytes_in_sequence].toString();
-        this.bytes_in_sequence = this.bytes_remaining = 0;
 
-        // move iterator forward by number of byte read during sequencing
-        i = i + j - 1;
+        if ((i + seqLen) > data.length) { // bytes needed to complete char fall outside data length, we have a boundary split
+          this.bytes_in_sequence = seqLen;
+          this.bytes_remaining = (i + seqLen) - data.length;
+          for (var k = 0; i + k < data.length; k++) {
+            this.temp_buffs[seqLen][k] = data[i + k]; // keep the partial char, then return for another chunk
+          }
+          return true;
+        }
 
-        // pass data to parser and move forward to parse rest of data
-        this._parser.write(this.string);
-        this.emit("data", this.string);
+        var seqBytes = data.slice(i, i + seqLen);
+        for (var idx = 1; idx < seqLen; idx++) {
+          if (!this._validSequenceByte(seqBytes, idx, seqBytes[idx])) {
+            return this._failEncoding(seqBytes[idx], "Invalid UTF-8 sequence");
+          }
+        }
+        this._emitString(seqBytes);
+        i += seqLen;
         continue;
       }
 
-      // if no remainder bytes carried over, parse multi byte (>=128) chars one at a time
-      if (this.bytes_remaining === 0 && n >= 128) {
-        if ((n >= 194) && (n <= 223)) this.bytes_in_sequence = 2;
-        if ((n >= 224) && (n <= 239)) this.bytes_in_sequence = 3;
-        if ((n >= 240) && (n <= 244)) this.bytes_in_sequence = 4;
-        if ((this.bytes_in_sequence + i) > data.length) { // if bytes needed to complete char fall outside data length, we have a boundary split
-
-          for (var k = 0; k <= (data.length - 1 - i); k++) {
-            this.temp_buffs[this.bytes_in_sequence][k] = data[i + k]; // fill temp data of correct size with bytes available in this chunk
-          }
-          this.bytes_remaining = (i + this.bytes_in_sequence) - data.length;
-
-          // immediately return as we need another chunk to sequence the character
-          return true;
-        } else {
-          this.string = data.slice(i, (i + this.bytes_in_sequence)).toString();
-          i = i + this.bytes_in_sequence - 1;
-
-          this._parser.write(this.string);
-          this.emit("data", this.string);
-          continue;
-        }
-      }
-
-      // is there a range of characters that are immediately parsable?
-      for (var p = i; p < data.length; p++) {
-        if (data[p] >= 128) break;
-      }
-      this.string = data.slice(i, p).toString();
-      this._parser.write(this.string);
-      this.emit("data", this.string);
-      i = p - 1;
-
-      // handle any remaining characters using multibyte logic
-      continue;
+      // a run of immediately parsable ASCII characters
+      var p = i + 1;
+      while (p < data.length && data[p] < 128) p++;
+      this._emitString(data.slice(i, p));
+      i = p;
     }
+
+    return true;
+  };
+
+  // A continuation byte is valid at `index` of a sequence whose leading byte
+  // is bytes[0]. Index 1 is additionally constrained to reject overlong
+  // encodings, UTF-16 surrogates and code points beyond U+10FFFF.
+  CStream.prototype._validSequenceByte = function (bytes, index, byte) {
+    if (byte < 0x80 || byte > 0xBF) return false;
+    if (index === 1 && bytes[0] >= 0x80) {
+      var range = utf8SecondByteRange(bytes[0]);
+      if (byte < range[0] || byte > range[1]) return false;
+    }
+    return true;
+  };
+
+  // Decode a validated sequence and hand it to the parser exactly once.
+  CStream.prototype._emitString = function (bytes) {
+    this.string = bytes.toString();
+    this._parser.write(this.string);
+    this.emit("data", this.string);
+  };
+
+  CStream.prototype._failEncoding = function (byte, message) {
+    var err = new Error(message + " (0x" + byte.toString(16).toUpperCase() +
+                        ") at position " + this._parser.position + ".");
+    err.name = "InvalidUtf8Error";
+    this._encodingError = err;
+    this.bytes_remaining = this.bytes_in_sequence = 0;
+    this.writable = false;
+    this.emit("error", err);
+    return false;
+  };
+
+  // Drop a pending encoding error so the stream can be fed new input. Any
+  // bytes that belonged to the rejected sequence are discarded.
+  CStream.prototype.resume = function () {
+    this._encodingError = null;
+    this.bytes_remaining = this.bytes_in_sequence = 0;
+    this.writable = true;
+    this._parser.resume();
+    return this;
   };
 
   CStream.prototype.end = function (chunk) {
-    if (chunk && chunk.length) this._parser.write(chunk.toString());
+    if (this._encodingError) return false;
+    if (chunk && chunk.length) {
+      if (this.write(chunk) === false) return false;
+    }
+    if (this.bytes_remaining > 0) {
+      // an incomplete multi byte sequence was left dangling at end of input
+      return this._failEncoding(this.temp_buffs[this.bytes_in_sequence][0],
+                                "Incomplete UTF-8 sequence at end of input");
+    }
     this._parser.end();
     return true;
   };
